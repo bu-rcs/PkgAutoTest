@@ -11,11 +11,19 @@ params.test_results_dir = ""     // Directory where the per-test result files ar
 
 nextflow.enable.dsl=2
 
-// NOTE: These are assigned WITHOUT 'def' on purpose so that they are visible
-// inside the process directives and the workflow.onComplete handler.
-csv_base = params.csv_input ? file(params.csv_input).getName().replaceFirst(/\.csv$/, '') : "input"
-test_results_dir = params.test_results_dir ? params.test_results_dir : "test_results_${csv_base}"
-report_file = "report_${csv_base}.csv"
+// NOTE: These are functions, not script-level variables, because the Nextflow 26
+// strict syntax does not allow statements between script declarations (issue
+// #59).  Functions are visible inside process directives, process scripts and
+// the workflow, which is what the old non-'def' globals were used for.
+def csvBase() {
+    params.csv_input ? file(params.csv_input).getName().replaceFirst(/\.csv$/, '') : "input"
+}
+def testResultsDir() {
+    params.test_results_dir ? params.test_results_dir : "test_results_${csvBase()}"
+}
+def reportFile() {
+    "report_${csvBase()}.csv"
+}
 
 // THE REPORT'S COLUMNS, DEFINED ONCE HERE: report column name -> the shell
 // variable holding its value in the runTests script.  The header line and the
@@ -27,7 +35,8 @@ report_file = "report_${csv_base}.csv"
 // The values are literal shell text, not Nextflow variables: the per-row
 // values from the input CSV are assigned to shell variables at the top of the
 // script so that everything in this map is resolved by bash at run time.
-report_columns = [
+def reportColumns() {
+  [
     'job_number'     : '$JOB_ID',
     'hostname'       : '$HOSTNAME',
     'qsub_file'      : '$QSUB_FILE',
@@ -42,60 +51,72 @@ report_columns = [
     'install_date'   : '$INSTALL_DATE',
     'workdir'        : '$WORKDIR',
     'test_path'      : '$TEST_PATH',
-]
-report_header = report_columns.keySet().join(', ')
-report_values = report_columns.values().join(', ')
+  ]
+}
+def reportHeader() {
+    reportColumns().keySet().join(', ')
+}
+def reportValues() {
+    reportColumns().values().join(', ')
+}
 
 
 workflow {
 
+    main:
     // Load the csv file and split the rows into tuples.
     // Then execute runTests process.  Each test publishes its own single-row
-    // CSV into test_results_dir as it completes; the rows are concatenated into
-    // report_file by collect_report.py in the onComplete handler below.
+    // CSV into the test results dir as it completes; the rows are concatenated
+    // into the report file by collect_report.py in the onComplete section below.
     // We deliberately do NOT use collectFile() here: it is a terminal barrier
     // that never fires if a task dies without emitting its output file, which
     // would hang the whole pipeline (see also issue #18).
-    Channel.fromPath(params.csv_input, checkIfExists: true, type:'file') \
+    channel.fromPath(params.csv_input, checkIfExists: true, type:'file') \
         | splitCsv(header:true) \
         | map { row-> tuple(row.module_name, row.version, row.module_name_version, row.module_pkg_dir, row.module_installer, row.module_install_date, row.module_category, row.module_prereqs , row.test_path, row.qsub_options) } \
         | runTests
 
-}
-
-
-// Assemble report_file from the published row files.  This runs even when the
-// pipeline errors out or tasks are ignored, so a partial run still produces a
-// usable report.  collect_report.py also reconciles the collected rows against
-// the input CSV and records any test that produced no row at all.
-workflow.onComplete {
-
-    def collector = file("${projectDir}/collect_report.py")
+    // Assemble the report file from the published row files.  This runs even
+    // when the pipeline errors out or tasks are ignored, so a partial run still
+    // produces a usable report.  collect_report.py also reconciles the collected
+    // rows against the input CSV and records any test that produced no row at all.
+    //
+    // The handler runs after this workflow body has finished, when 'params' and
+    // the helper functions are no longer reachable from inside it (null object
+    // errors).  So everything it needs is captured in local variables here.
+    def results_dir = testResultsDir()
+    def report_name = reportFile()
+    def report_head = reportHeader()
+    def input_csv   = params.csv_input
+    def collector   = file("${projectDir}/collect_report.py")
     def collector_cmd = collector.exists() ? collector.toString() : "collect_report.py"
 
-    def cmd = [ collector_cmd,
-                "--test_results_dir", test_results_dir,
-                "--input", params.csv_input,
-                "--output", report_file,
-                "--header", report_header ]
+    workflow.onComplete {
 
-    println "Collecting report: ${cmd.join(' ')}"
+        def cmd = [ collector_cmd,
+                    "--test_results_dir", results_dir,
+                    "--input", input_csv,
+                    "--output", report_name,
+                    "--header", report_head ]
 
-    try {
-        def proc = cmd.execute()
-        def out = new StringBuffer()
-        def err = new StringBuffer()
-        proc.waitForProcessOutput(out, err)
-        if( out ) println out.toString().trim()
-        if( err ) System.err.println err.toString().trim()
-        if( proc.exitValue() != 0 )
-            System.err.println "WARNING: collect_report.py exited with status ${proc.exitValue()} - the report is incomplete, see the summary above."
-    }
-    catch( Exception e ) {
-        System.err.println "ERROR: could not run collect_report.py (${e.message})."
-        System.err.println "       Assemble the report by hand with:"
-        System.err.println "       collect_report.py --test_results_dir ${test_results_dir} --input ${params.csv_input} --output ${report_file}"
-        System.err.println "       (the header is taken from the result files when --header is not given)"
+        println "Collecting report: ${cmd.join(' ')}"
+
+        try {
+            def proc = cmd.execute()
+            def out = new StringBuffer()
+            def err = new StringBuffer()
+            proc.waitForProcessOutput(out, err)
+            if( out ) println out.toString().trim()
+            if( err ) System.err.println err.toString().trim()
+            if( proc.exitValue() != 0 )
+                System.err.println "WARNING: collect_report.py exited with status ${proc.exitValue()} - the report is incomplete, see the summary above."
+        }
+        catch( Exception e ) {
+            System.err.println "ERROR: could not run collect_report.py (${e.message})."
+            System.err.println "       Assemble the report by hand with:"
+            System.err.println "       collect_report.py --test_results_dir ${results_dir} --input ${input_csv} --output ${report_name}"
+            System.err.println "       (the header is taken from the result files when --header is not given)"
+        }
     }
 }
 
@@ -113,9 +134,9 @@ process runTests {
     // input row, so a re-run of the same test overwrites its previous row.
     // The row is matched back to its input row on the test_path column inside
     // the file, not on this name.
-    publishDir test_results_dir, mode: 'copy', overwrite: true,
-               saveAs: { fn -> (module_name_version + '_' + file(test_path).getName())
-                                   .replaceAll('[^A-Za-z0-9._-]', '_') + '.csv' }
+    publishDir( path: { testResultsDir() }, mode: 'copy', overwrite: true,
+                saveAs: { _fn -> (module_name_version + '_' + file(test_path).getName())
+                                    .replaceAll('[^A-Za-z0-9._-]', '_') + '.csv' } )
 
     input:
     tuple val(module_name), val(version), val(module_name_version), val(module_pkg_dir), val(module_installer), val(module_install_date), val(module_category), val( module_prereqs ), val(test_path), val(qsub_options)
@@ -175,8 +196,8 @@ process runTests {
     fi
 
 cat > \$METRICS << EOF
-${report_header}
-${report_values}
+${reportHeader()}
+${reportValues()}
 EOF
 
     exit 0
