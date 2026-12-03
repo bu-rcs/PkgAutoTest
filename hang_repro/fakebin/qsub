@@ -1,0 +1,21 @@
+#!/bin/bash
+# Fake SGE qsub for hang_repro/run_hang_test.sh.  Nextflow's sge executor calls
+# `qsub .command.run` from the task work dir and expects the job id on stdout
+# (the script has '#$ -terse').
+#
+# - A script that asks for the parallel environment "nonexistent_pe" is
+#   rejected the way real SGE rejects it (issue #48's reproduction): message on
+#   stderr, exit status 1, no job created.
+# - Anything else is "run" as a detached background job; its pid is the job id.
+script="${@: -1}"
+if grep -q 'nonexistent_pe' "$script"; then
+    echo 'Unable to run job: parallel environment "nonexistent_pe" does not exist.' >&2
+    echo 'Exiting.' >&2
+    exit 1
+fi
+mkdir -p "$FAKE_SGE_STATE"
+JOB_ID_VALUE=$$
+nohup env JOB_ID=$JOB_ID_VALUE bash "$script" > .command.log 2>&1 < /dev/null &
+pid=$!
+echo "$pid" > "$FAKE_SGE_STATE/$pid"
+echo "$pid"
