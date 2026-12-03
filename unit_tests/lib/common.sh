@@ -64,14 +64,22 @@ HEADER='module_name,version,module_name_version,module_pkg_dir,module_installer,
 GOOD="-l h_rt=0:10:00"        # qsub_options of a valid test
 BADPE="-pe nonexistent_pe 4"  # rejected at submit, as in issue #48
 
-# One fake module tree per name: <name>/1.0/test/test.qsub.  kind "pass" (the
-# default) prints Passed; kind "fail" prints Error, which the pipeline reports
-# as FAILED while the Nextflow task itself succeeds.
+# One fake module tree per name: <name>/1.0/test/test.qsub.  Kinds:
+#   pass (default)  prints Passed
+#   fail            prints Error, which the pipeline reports as FAILED while the
+#                   Nextflow task itself succeeds
+#   unreadable      passes, but the test dir holds a file nobody can read, so the
+#                   pipeline's first step (cp -r of the test dir) fails (issue #55)
+#   locked          passes, but leaves a non-writable directory behind, so the
+#                   cleanup rm -rf of --keep_passed false fails (issue #54)
 make_module() {   # name [kind] -> echoes the test_path
     local d="$SCRATCH/pkg/$1/1.0/test" word=Passed
     [ "$2" = fail ] && word=Error
     mkdir -p "$d"
-    printf '#!/bin/bash\n#$ -P rcstest\necho %s\n' "$word" > "$d/test.qsub"
+    printf '#!/bin/bash\n#$ -P rcstest\n' > "$d/test.qsub"
+    [ "$2" = locked ] && printf 'mkdir locked && echo x > locked/file && chmod 555 locked\n' >> "$d/test.qsub"
+    printf 'echo %s\n' "$word" >> "$d/test.qsub"
+    [ "$2" = unreadable ] && { echo secret > "$d/secret"; chmod 000 "$d/secret"; }
     echo "$d/test.qsub"
 }
 csv_row() {       # name qsub_options [kind]
@@ -123,6 +131,17 @@ check_report() {
     echo "WRONG: report does not match the input"; return 1
 }
 
+# check_no_failed_tasks LABEL: no Nextflow task failed (and was ignored).  A
+# failed task means Nextflow could not create the environment to run the test;
+# a problem in a module's own files or test must be a FAILED/PASSED row instead.
+check_no_failed_tasks() {
+    local n; n=$(grep -c 'Error is ignored' "$1.log")
+    echo "tasks that failed and were ignored: $n (expected 0)"
+    [ "$n" -eq 0 ] && return 0
+    grep -h 'Error is ignored' "$1.log" | cut -c1-200 | sed 's/^/    /'
+    echo "WRONG: a task failed, so its row was never published"; return 1
+}
+
 submitted() { grep -c 'submitted process' "$1.log"; }    # jobs submitted in run LABEL
 cached()    { grep -c 'Cached process' "$1.log"; }       # tasks reused by -resume
 
@@ -152,7 +171,8 @@ run_test() {
     local body=$1 name
     name=$(basename "$0" .sh); name=${name#test_}
     SCRATCH=$(mktemp -d "${WORKROOT:-$DEFAULT_ROOT}/unit_test.XXXXXX") || exit 2
-    [ $KEEP -eq 1 ] || trap 'rm -rf "$SCRATCH"' EXIT
+    # fixtures may be deliberately unreadable/undeletable: restore permissions first
+    [ $KEEP -eq 1 ] || trap 'chmod -R u+rwx "$SCRATCH" 2>/dev/null; rm -rf "$SCRATCH"' EXIT
     mkdir -p "$SCRATCH/run" && cd "$SCRATCH/run" || exit 2
     export FAKE_SGE_STATE="$SCRATCH/run/fake_sge_state"
     echo "=== $name  [$EXECUTOR_DESC; timeout ${TIMEOUT}s per Nextflow run]"
