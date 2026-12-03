@@ -15,23 +15,33 @@
 # the rejected test as NO_RESULT.  Exit status 0 = every case behaved that
 # way, 1 = at least one case HUNG or produced a wrong report.
 #
-# Usage: hang_repro/run_hang_test.sh [-p pkgtest.nf] [-t SECONDS] [-k] [case ...]
+# With -s the fake qsub/qstat are NOT used: the same cases submit real jobs to
+# the real SGE (each valid test is a tiny `echo Passed` job with h_rt=10min,
+# charged to -P $PROJECT, default rcstest).  SGE itself rejects the
+# "nonexistent_pe" tests at submit.  The scratch dir must be visible from the
+# compute nodes, so it is made under <repo>/temp (git-ignored) instead of $TMPDIR.
+#
+# Usage: hang_repro/run_hang_test.sh [-s] [-p pkgtest.nf] [-t SECONDS] [-k] [case ...]
 #   cases: control  rejected_among_passing  rejected_only      (default: all)
 #     control                 all tests valid - must finish (checks the harness)
 #     rejected_among_passing  1 of 4 rejected at submit - today's cron hang
 #     rejected_only           the single test is rejected - issue #48's repro
 #   -p  pipeline to test (default: ../nextflow/pkgtest.nf next to this script)
-#   -t  seconds to wait before calling it a hang (default 150)
+#   -s  submit to the real SGE instead of the fake one (see above)
+#   -t  seconds to wait before calling it a hang (default 150; 600 with -s,
+#       since real jobs queue)
 #   -k  keep the scratch directory
 # Environment: NEXTFLOW (nextflow binary; default: nextflow on PATH, else the
 #   25.04.7 module's), WORKROOT (where scratch dirs are made; default $TMPDIR).
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PIPELINE="$HERE/../nextflow/pkgtest.nf"
-TIMEOUT=150
+TIMEOUT=""
 KEEP=0
-while getopts "p:t:k" o; do
+REAL=0
+while getopts "p:t:ks" o; do
     case $o in
+        s) REAL=1 ;;
         p) PIPELINE=$(readlink -f "$OPTARG") ;;
         t) TIMEOUT=$OPTARG ;;
         k) KEEP=1 ;;
@@ -39,6 +49,7 @@ while getopts "p:t:k" o; do
     esac
 done
 shift $((OPTIND-1))
+[ -n "$TIMEOUT" ] || { [ $REAL -eq 1 ] && TIMEOUT=600 || TIMEOUT=150; }
 CASES=${*:-control rejected_among_passing rejected_only}
 
 NF=${NEXTFLOW:-$(command -v nextflow || echo /share/pkg.8/nextflow/25.04.7/install/bin/nextflow)}
@@ -50,11 +61,21 @@ if [ -z "$NXF_JAVA_HOME" ] && [ -d /share/pkg.8/java/21.0.4/install/jdk-21.0.4 ]
     export NXF_JAVA_HOME=/share/pkg.8/java/21.0.4/install/jdk-21.0.4
 fi
 
-SCRATCH=$(mktemp -d "${WORKROOT:-${TMPDIR:-/tmp}}/hang_repro.XXXXXX") || exit 2
+if [ $REAL -eq 1 ]; then
+    command -v qsub > /dev/null || { echo "-s needs a real qsub on PATH" >&2; exit 2; }
+    mkdir -p "$HERE/../temp"
+    DEFAULT_ROOT="$HERE/../temp"
+    FAKEPATH=""
+else
+    DEFAULT_ROOT="${TMPDIR:-/tmp}"
+    FAKEPATH="$HERE/fakebin:"
+fi
+SCRATCH=$(mktemp -d "${WORKROOT:-$DEFAULT_ROOT}/hang_repro.XXXXXX") || exit 2
 [ $KEEP -eq 1 ] || trap 'rm -rf "$SCRATCH"' EXIT
 echo "pipeline: $PIPELINE"
 echo "nextflow: $NF ($($NF -version 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -m1 'version'))"
 echo "scratch:  $SCRATCH"
+[ $REAL -eq 1 ] && echo "executor: REAL SGE, project ${PROJECT:-rcstest}" || echo "executor: fake qsub/qstat"
 
 # One fake module tree: <name>/1.0/test/test.qsub that prints Passed.
 make_module() {   # name -> echoes the test_path
@@ -64,20 +85,22 @@ make_module() {   # name -> echoes the test_path
     echo "$d/test.qsub"
 }
 csv_row() {       # name qsub_options
-    printf '%s,1.0,%s/1.0,%s/pkg,tester,01/01/26,misc,none,%s,"%s"\n' \
+    printf '%s,1.0,%s/1.0,%s/pkg,tester,01/01/26,misc,none,%s,%s\n' \
         "$1" "$1" "$SCRATCH" "$(make_module "$1")" "$2"
 }
 HEADER='module_name,version,module_name_version,module_pkg_dir,module_installer,module_install_date,module_category,module_prereqs,test_path,qsub_options'
+
+GOOD="-l h_rt=0:10:00"   # qsub_options of a valid test
 
 build_csv() {     # case -> csv path, expected row count on stdout of caller via global
     local f="$SCRATCH/$1.csv"
     echo "$HEADER" > "$f"
     case $1 in
         control)
-            csv_row good1 "-l h_rt=0:10:00" >> "$f"; csv_row good2 "" >> "$f"; EXPECT_ROWS=2; EXPECT_NO_RESULT=0 ;;
+            csv_row good1 "$GOOD" >> "$f"; csv_row good2 "$GOOD" >> "$f"; EXPECT_ROWS=2; EXPECT_NO_RESULT=0 ;;
         rejected_among_passing)
-            csv_row good1 "" >> "$f"; csv_row badpe "-pe nonexistent_pe 4" >> "$f"
-            csv_row good2 "" >> "$f"; csv_row good3 "" >> "$f"; EXPECT_ROWS=4; EXPECT_NO_RESULT=1 ;;
+            csv_row good1 "$GOOD" >> "$f"; csv_row badpe "-pe nonexistent_pe 4" >> "$f"
+            csv_row good2 "$GOOD" >> "$f"; csv_row good3 "$GOOD" >> "$f"; EXPECT_ROWS=4; EXPECT_NO_RESULT=1 ;;
         rejected_only)
             csv_row badpe "-pe nonexistent_pe 4" >> "$f"; EXPECT_ROWS=1; EXPECT_NO_RESULT=1 ;;
         *) echo "unknown case $1" >&2; return 1 ;;
@@ -92,8 +115,9 @@ run_case() {
     export FAKE_SGE_STATE="$dir/fake_sge_state"
     echo; echo "=== $c: $EXPECT_ROWS test(s), $EXPECT_NO_RESULT rejected at submit; timeout ${TIMEOUT}s"
     local t0=$SECONDS
-    PATH="$HERE/fakebin:$PATH" timeout -k 15 "$TIMEOUT" \
+    PATH="$FAKEPATH$PATH" timeout -k 15 "$TIMEOUT" \
         "$NF" -log "$dir/nextflow.log" run "$PIPELINE" --csv_input "$CSV" --executor sge \
+        --project "${PROJECT:-rcstest}" \
         > "$dir/stdout.txt" 2>&1 < /dev/null
     local rc=$? secs=$((SECONDS - t0))
     # tidy up anything the hung run left behind

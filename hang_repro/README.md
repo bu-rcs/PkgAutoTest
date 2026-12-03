@@ -11,6 +11,7 @@ asks for the parallel environment `nonexistent_pe`.
     hang_repro/run_hang_test.sh                      # all cases
     hang_repro/run_hang_test.sh -p /path/to/modified/pkgtest.nf rejected_only
     hang_repro/run_hang_test.sh -t 300 -k            # longer wait, keep scratch
+    hang_repro/run_hang_test.sh -s                   # same cases, REAL SGE jobs
 
 | case | what | expected from a fixed pipeline |
 |---|---|---|
@@ -22,3 +23,17 @@ A case FAILS if Nextflow is still running after `-t` seconds (default 150), or i
 it ends without a report that has one row per input row.  `control` takes ~20 s.
 The input CSVs are generated at run time, because `.gitignore` excludes `*.csv`
 and `test*/`.
+
+## Real SGE (`-s`)
+
+Skips the fake `qsub`/`qstat` and submits real jobs: each valid test is a tiny
+`echo Passed` job (`h_rt=10min`, charged to `-P $PROJECT`, default `rcstest`).
+SGE itself rejects the `nonexistent_pe` tests ("job rejected: the requested
+parallel environment ... does not exist").  The scratch directory is made under
+`<repo>/temp/` (git-ignored) because compute nodes must be able to read it.
+The default timeout is 600 s; the control takes ~2 min, and a case that hangs
+costs the full timeout.  Run it from a login or interactive session, not from
+a node where `qsub` is unavailable.
+
+Results on Nextflow 25.04.7, both modes: `control` passes; `rejected_among_passing`
+and `rejected_only` hang (`pendingCount=1`, "Error is ignored" in the log).
