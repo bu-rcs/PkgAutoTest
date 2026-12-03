@@ -1,5 +1,5 @@
 #!/bin/bash
-# Fake SGE qsub for hang_repro/run_hang_test.sh.  Nextflow's sge executor calls
+# Fake SGE qsub for unit_tests/run_all.sh.  Nextflow's sge executor calls
 # `qsub .command.run` from the task work dir and expects the job id on stdout
 # (the script has '#$ -terse').
 #
